@@ -23,7 +23,9 @@ runs:
     - name: Tag Version
       if: ${{ inputs.build-tool == 'maven' || inputs.app-type == 'next-js' || inputs.app-type == 'vite' || inputs.build-tool == 'gradle' }}
       shell: bash
-      run: git tag -a pr-${{ env.PR_NUMBER }}-$GITHUB_RUN_NUMBER -m "pr-${{ env.PR_NUMBER }}-$GITHUB_RUN_NUMBER"
+      run: |
+        PR_TAG="pr-$PR_NUMBER-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+        git tag -a "$PR_TAG" -m "$PR_TAG"
 
     - name: Disable git hooks for npm version
       if: ${{ inputs.app-type == 'npm-ui-lib' }}
@@ -36,4 +38,4 @@ runs:
       run: |
         CURRENT_VERSION=$(node -p "require('./package.json').version")
         BASE_VERSION=${CURRENT_VERSION%%-*}
-        npm version "$BASE_VERSION-pr.${{ env.PR_NUMBER }}.$GITHUB_RUN_NUMBER" --tag-version-prefix=""
+        npm version "$BASE_VERSION-pr.$PR_NUMBER.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" --tag-version-prefix=""

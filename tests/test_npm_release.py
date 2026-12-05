@@ -61,6 +61,89 @@ class NpmReleaseTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("another-new-tag", git("ls-remote", "--tags", "origin").stdout)
 
+    def test_npm_pr_tag_is_unique_across_attempts_on_a_reused_checkout(self):
+        tag = next(s["run"] for s in steps("actions/tag/pr") if s.get("name") == "Tag NPM Lib Version")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            manifest = root / "package.json"
+            manifest.write_text(json.dumps({"name": "preview-fixture", "version": "2.0.11"}))
+            git("add", "package.json")
+            git("commit", "-m", "fixture")
+            initial = git("rev-parse", "HEAD")
+            for attempt in ("1", "2"):
+                env = {**os.environ, "PR_NUMBER": "167", "GITHUB_RUN_NUMBER": "211", "GITHUB_RUN_ATTEMPT": attempt}
+                subprocess.run(["bash", "-e", "-c", tag], cwd=root, env=env, check=True, capture_output=True)
+                self.assertEqual(json.loads(manifest.read_text())["version"], f"2.0.11-pr.167.211.{attempt}")
+                git("reset", "--hard", initial)
+            self.assertEqual(git("tag").splitlines(), ["2.0.11-pr.167.211.1", "2.0.11-pr.167.211.2"])
+
+    def test_pr_tag_push_retries_and_checks_the_remote_commit(self):
+        push = next(s["run"] for s in steps("actions/tag") if s.get("name") == "Push tag")
+        for mode, attempts, success in [("retry", 2, True), ("accepted", 1, True), ("conflict", 1, False), ("rejected", 3, False)]:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                sandbox = root / "checkout"
+                sandbox.mkdir()
+                remote = root / "remote.git"
+
+                def git(*args):
+                    return subprocess.check_output(["git", *args], cwd=sandbox, text=True).strip()
+
+                git("init", "--bare", str(remote))
+                git("init")
+                git("config", "user.email", "test@example.com")
+                git("config", "user.name", "Test")
+                git("remote", "add", "origin", str(remote))
+                git("commit", "--allow-empty", "-m", "initial")
+                tag = "test-preview"
+                if mode == "conflict":
+                    git("tag", "-a", tag, "-m", tag)
+                    git("push", "origin", f"refs/tags/{tag}")
+                    git("tag", "-d", tag)
+                git("commit", "--allow-empty", "-m", "preview")
+                git("tag", "-a", tag, "-m", tag)
+                snapshot = root / "before"
+                snapshot.touch()
+                env_file = root / "env"
+                counter = root / "pushes"
+                env = {**os.environ, "GITHUB_EVENT_NAME": "pull_request", "GITHUB_ENV": str(env_file), "TAGS_BEFORE_FILE": str(snapshot), "PUSH_MODE": mode, "PUSH_COUNTER": str(counter)}
+                wrapper = """
+                sleep() { :; }
+                git() {
+                    if [[ "$1" != push ]]; then
+                        command git "$@"
+                        return
+                    fi
+                    echo push >> "$PUSH_COUNTER"
+                    case "$PUSH_MODE" in
+                        retry)
+                            if [[ $(wc -l < "$PUSH_COUNTER") -eq 1 ]]; then return 1; fi
+                            command git "$@"
+                            ;;
+                        accepted)
+                            command git "$@" || return
+                            return 1
+                            ;;
+                        conflict|rejected) return 1 ;;
+                    esac
+                }
+                """
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", wrapper + push], cwd=sandbox, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
+                self.assertEqual(len(counter.read_text().splitlines()), attempts)
+                if success:
+                    self.assertEqual(env_file.read_text(), f"LATEST_TAG={tag}\n")
+                else:
+                    self.assertFalse(env_file.exists())
+                    self.assertIn("different commit" if mode == "conflict" else "after 3 attempts", result.stdout)
+
     def test_release_versions_only_a_clean_checkout(self):
         release = next(s["run"] for s in steps("actions/release/npm") if s.get("name") == "NPM Release")
         for initial, expected, dirty, occupied in [
@@ -141,18 +224,16 @@ class NpmReleaseTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertFalse(any("actions/checkout@" in s.get("uses", "") for s in steps(action)))
 
-    def test_nested_action_references_use_the_prepared_release(self):
-        orchestrator = steps("actions/tag-release")
-        expected = next(s["uses"].rsplit("@", 1)[1] for s in orchestrator if s.get("uses", "").startswith("gustavogarayalde/github-actions/"))
-        self.assertRegex(expected, r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        for manifest in (ROOT / "actions").rglob("action.yml"):
+    def test_nested_action_references_use_the_same_commit(self):
+        manifests = (ROOT / "actions").rglob("action.yml")
+        for manifest in manifests:
             for step in yaml.safe_load(manifest.read_text())["runs"]["steps"]:
                 reference = step.get("uses", "")
-                if reference.startswith("gustavogarayalde/github-actions/"):
-                    action, version = reference.split("@")
-                    self.assertEqual(version, expected)
-                    local = action.removeprefix("gustavogarayalde/github-actions/")
-                    self.assertTrue((ROOT / local / "action.yml").exists())
+                with self.subTest(manifest=manifest.relative_to(ROOT), reference=reference):
+                    self.assertFalse(reference.startswith("gustavogarayalde/github-actions/"))
+                    if reference.startswith("$/"):
+                        self.assertNotIn("@", reference)
+                        self.assertTrue((ROOT / reference[2:] / "action.yml").is_file())
 
     def test_build_uses_a_reproducible_install_including_dev_dependencies(self):
         install = next(s for s in steps("actions/build/npm") if s.get("name") == "Install Dependencies")
