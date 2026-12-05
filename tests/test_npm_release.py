@@ -144,6 +144,30 @@ class NpmReleaseTests(unittest.TestCase):
                     self.assertFalse(env_file.exists())
                     self.assertIn("different commit" if mode == "conflict" else "after 3 attempts", result.stdout)
 
+    def test_actions_release_only_accepts_merges_into_main(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        eligibility = workflow["jobs"]["eligibility"]["steps"][0]["run"]
+        valid = {"merged_at": "2026-12-05T12:00:00Z", "base": {"ref": "main"}, "merge_commit_sha": "test-sha"}
+        for pull_requests, expected in [
+            ([], "false"),
+            ([{**valid, "merged_at": None}], "false"),
+            ([{**valid, "base": {"ref": "feature"}}], "false"),
+            ([{**valid, "merge_commit_sha": "other-sha"}], "false"),
+            ([valid], "true"),
+        ]:
+            with self.subTest(pull_requests=pull_requests), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "github-output"
+                env = {
+                    **os.environ,
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_REPOSITORY": "example/github-actions",
+                    "GITHUB_SHA": "test-sha",
+                    "PULL_REQUESTS": json.dumps([pull_requests]),
+                }
+                mock = 'gh() { printf "%s\\n" "$PULL_REQUESTS"; }\nsleep() { :; }\n'
+                subprocess.run(["bash", "-eo", "pipefail", "-c", mock + eligibility], env=env, check=True)
+                self.assertEqual(output.read_text().strip(), f"merged={expected}")
+
     def test_actions_release_increments_patch_or_recovers_existing_tag(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
         publish = workflow["jobs"]["publish"]["steps"][1]["run"]

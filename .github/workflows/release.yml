@@ -1,9 +1,8 @@
 name: Release GitHub Actions
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
 
 permissions:
   contents: read
@@ -13,13 +12,40 @@ concurrency:
   queue: max
 
 jobs:
+  eligibility:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - name: Verify the commit was merged through a pull request
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in 1 2 3; do
+            pull_requests=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")
+            if jq -e --arg sha "$GITHUB_SHA" 'any(.[][]; .merged_at != null and .base.ref == "main" and .merge_commit_sha == $sha)' <<< "$pull_requests" >/dev/null; then
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # GitHub may index the pull request association after delivering the push.
+            if [[ "$attempt" != 3 ]]; then
+              sleep 5
+            fi
+          done
+          echo "merged=false" >> "$GITHUB_OUTPUT"
+
   validate:
-    if: github.event.pull_request.merged == true
+    needs: eligibility
+    if: needs.eligibility.outputs.merged == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -40,7 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Publish next patch release
