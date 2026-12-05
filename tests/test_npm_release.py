@@ -224,18 +224,16 @@ class NpmReleaseTests(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertFalse(any("actions/checkout@" in s.get("uses", "") for s in steps(action)))
 
-    def test_nested_action_references_use_the_prepared_release(self):
-        orchestrator = steps("actions/tag-release")
-        expected = next(s["uses"].rsplit("@", 1)[1] for s in orchestrator if s.get("uses", "").startswith("gustavogarayalde/github-actions/"))
-        self.assertRegex(expected, r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        for manifest in (ROOT / "actions").rglob("action.yml"):
+    def test_nested_action_references_use_the_same_commit(self):
+        manifests = (ROOT / "actions").rglob("action.yml")
+        for manifest in manifests:
             for step in yaml.safe_load(manifest.read_text())["runs"]["steps"]:
                 reference = step.get("uses", "")
-                if reference.startswith("gustavogarayalde/github-actions/"):
-                    action, version = reference.split("@")
-                    self.assertEqual(version, expected)
-                    local = action.removeprefix("gustavogarayalde/github-actions/")
-                    self.assertTrue((ROOT / local / "action.yml").exists())
+                with self.subTest(manifest=manifest.relative_to(ROOT), reference=reference):
+                    self.assertFalse(reference.startswith("gustavogarayalde/github-actions/"))
+                    if reference.startswith("$/"):
+                        self.assertNotIn("@", reference)
+                        self.assertTrue((ROOT / reference[2:] / "action.yml").is_file())
 
     def test_build_uses_a_reproducible_install_including_dev_dependencies(self):
         install = next(s for s in steps("actions/build/npm") if s.get("name") == "Install Dependencies")
