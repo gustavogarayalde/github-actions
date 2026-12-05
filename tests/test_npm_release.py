@@ -144,6 +144,59 @@ class NpmReleaseTests(unittest.TestCase):
                     self.assertFalse(env_file.exists())
                     self.assertIn("different commit" if mode == "conflict" else "after 3 attempts", result.stdout)
 
+    def test_actions_release_increments_patch_or_recovers_existing_tag(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+        publish = workflow["jobs"]["publish"]["steps"][1]["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event_log = root / "gh.log"
+            gh = root / "gh"
+            gh.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+                'if [[ "$2" == view ]]; then printf "%s\\n" "$RELEASE_EXISTS"; fi\n'
+            )
+            gh.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{root}:{os.environ['PATH']}",
+                "GH_LOG": str(event_log),
+                "GITHUB_REPOSITORY": "example/github-actions",
+                "RELEASE_EXISTS": "false",
+            }
+
+            def run(*args):
+                return subprocess.check_output(args, cwd=root, env=env, text=True).strip()
+
+            run("git", "init", "-q")
+            run("git", "config", "user.email", "test@example.com")
+            run("git", "config", "user.name", "Test")
+            run("git", "commit", "--allow-empty", "-m", "previous release")
+            run("git", "tag", "v0.0.37")
+            run("git", "tag", "v9.0.0-rc.1")
+            run("git", "commit", "--allow-empty", "-m", "merged PR")
+            commit = run("git", "rev-parse", "HEAD")
+
+            run("bash", "-eo", "pipefail", "-c", publish)
+            self.assertEqual(
+                event_log.read_text().splitlines(),
+                [f"release create v0.0.38 --repo example/github-actions --target {commit} --generate-notes"],
+            )
+
+            run("git", "tag", "-a", "v0.0.38", "-m", "release tag")
+            event_log.write_text("")
+            run("bash", "-eo", "pipefail", "-c", publish)
+            self.assertEqual(
+                event_log.read_text().splitlines()[-1],
+                "release create v0.0.38 --repo example/github-actions --verify-tag --generate-notes",
+            )
+
+            env["RELEASE_EXISTS"] = "true"
+            event_log.write_text("")
+            run("bash", "-eo", "pipefail", "-c", publish)
+            self.assertEqual(len(event_log.read_text().splitlines()), 1)
+            self.assertTrue(event_log.read_text().startswith("release view v0.0.38 "))
+
     def test_release_versions_only_a_clean_checkout(self):
         release = next(s["run"] for s in steps("actions/release/npm") if s.get("name") == "NPM Release")
         for initial, expected, dirty, occupied in [
