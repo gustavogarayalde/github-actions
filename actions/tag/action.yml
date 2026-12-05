@@ -52,7 +52,31 @@ runs:
         fi
         RELEASE_TAG=${NEW_TAGS[0]}
         if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
-          git push origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          TAG_REF="refs/tags/$RELEASE_TAG"
+          LOCAL_COMMIT=$(git rev-parse "$TAG_REF^{commit}")
+          for ATTEMPT in 1 2 3; do
+            if git push origin "$TAG_REF:$TAG_REF"; then
+              break
+            fi
+            if ! REMOTE_TAG=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}"); then
+              echo "::error::Could not verify remote tag $RELEASE_TAG after a failed push."
+              exit 1
+            fi
+            if [[ -n "$REMOTE_TAG" ]]; then
+              # Annotated tags include a second line with the peeled commit.
+              REMOTE_COMMIT=$(awk -v ref="$TAG_REF" '$2 == ref { object = $1 } $2 == ref "^{}" { commit = $1 } END { print (commit == "" ? object : commit) }' <<< "$REMOTE_TAG")
+              if [[ "$REMOTE_COMMIT" == "$LOCAL_COMMIT" ]]; then
+                break
+              fi
+              echo "::error::Remote tag $RELEASE_TAG points to a different commit."
+              exit 1
+            fi
+            if [[ "$ATTEMPT" == 3 ]]; then
+              echo "::error::Could not push PR tag $RELEASE_TAG after $ATTEMPT attempts."
+              exit 1
+            fi
+            sleep "$ATTEMPT"
+          done
         else
           # A concurrent branch/tag update rejects the entire transaction.
           git push --atomic origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
